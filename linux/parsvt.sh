@@ -3,17 +3,17 @@
 # Program: ParsVT CRM Installation Script
 # Developer: Hamid Rabiei, Mohammad Hadadpour
 # Release: 1397-12-10
-# Update: 1405-08-10
+# Update: 1405-09-24
 # #########################################
 # Unified installer: Vtiger 8 / PHP 8.3, Vtiger 7 / PHP 7.4 (deprecated),
-# national internet (AlmaLinux 9), repair, ionCube, ClamAV, SSL, the PHP 8.3
-# upgrader (--php-upgrade) and CentOS 7/8 to AlmaLinux 8 (--convert-to-alma).
+# repair, ionCube, ClamAV, SSL, the PHP 8.3 upgrader (--php-upgrade)
+# and CentOS 7/8 to AlmaLinux 8 conversion (--convert-to-alma).
 #   RHEL family:   RHEL / CentOS 7+, AlmaLinux / Rocky / Oracle Linux 8+, Fedora 39+
 #   Debian family: Debian 11+, Ubuntu 20.04+, Linux Mint 21+, Pop!_OS 22.04+
 # bash parsvt.sh --help lists the command line options.
 #
-# Downloads from third-party sites fall back to a copy on our own server
-# (mirrorURL); files we host fall back to the official upstream where one exists.
+# Third-party downloads use the official upstream first and fall back to
+# our copy on this server (mirrorURL) when upstream is unreachable.
 #
 # Backup and restore:
 # Backups run daily at 22:00 via /usr/local/bin/parsvt-backup.sh,
@@ -24,8 +24,6 @@
 # first, then restores.
 # #########################################
 set -e
-shecanDNS1="178.22.122.100"
-shecanDNS2="185.51.200.2"
 Color_Off="\e[0m"
 Red="\e[0;31m"
 Green="\e[0;32m"
@@ -41,16 +39,17 @@ SETUPDIR="/var/www/html/"
 SETUPDIR2="/var/www/html"
 backupdirectory="/home/backup"
 counter=0
+dbtries=0
 LICENSEKEY=""
 app_dir=""
 adminPWD="123456789"
 mysqlPWD="123456789"
 installationType="Install"
 JavaVersion="461"
-WEBMIN_VERSION="2.670"
+WEBMIN_VERSION="2.680"
 VTIGER_VERSION="8"
 PHP_TARGET="8.3"
-PACKAGE_URL="http://$primarySite/modules/addons/easyservice/Installer/download.php"
+PACKAGE_URL="https://$primarySite/modules/addons/easyservice/Installer/download.php"
 PARSVT_PORTS="80 443 143 993 110 995 22 25 2525 587 465 3306 5038 9999 7777 2222 8080 8081 8443 10000"
 PHP_UPGRADE_CLI="no"
 CONVERT_CLI="no"
@@ -61,9 +60,7 @@ PANEL="none" PANEL_NAME="" PKG_MGR="none" REMI="no" DNF_SKIP="--skip-broken"
 major="" fullname=""
 ARCH=$(uname -m)
 
-# #############################################################################
 # OS, package, service and path abstraction
-# #############################################################################
 isRHEL() { [ "$OS_FAMILY" = "rhel" ]; }
 isDebianFamily() { [ "$OS_FAMILY" = "debian" ]; }
 isFedora() { [ "$OS_ID" = "fedora" ]; }
@@ -504,20 +501,6 @@ rhelEnableCRB() {
 	return 0
 }
 
-# national-internet (Install2) mirrors for EPEL and remi
-fixNationalMirrors() {
-	if [ -f "/etc/yum.repos.d/epel.repo" ]; then
-		sed -i 's/download.example\/pub/mirror.mobinhost.com/g' /etc/yum.repos.d/epel*.repo
-		sed -i 's/^#.*baseurl=http/baseurl=http/g' /etc/yum.repos.d/epel*.repo
-		sed -i 's/^metalink=http/#metalink=http/g' /etc/yum.repos.d/epel*.repo
-	fi
-	if [ -f "/etc/yum.repos.d/remi.repo" ]; then
-		sed -i 's/rpms.remirepo.net/mirror.aweb.co\/remi/g' /etc/yum.repos.d/remi*.repo
-		sed -i 's/^#.*baseurl=http/baseurl=http/g' /etc/yum.repos.d/remi*.repo
-		sed -i 's/^mirrorlist=http/#mirrorlist=http/g' /etc/yum.repos.d/remi*.repo
-		sed -i 's/baseurl=https/baseurl=http/g' /etc/yum.repos.d/remi*.repo
-	fi
-}
 
 # PHP <version> on Debian/Ubuntu: the distribution if it ships it, else ondrej PPA (Ubuntu) / sury.org (Debian)
 debianAddPHPRepo() {
@@ -679,19 +662,18 @@ getAllIPs() {
 	echo $ips
 }
 
-genPassword() { head -c 64 /dev/urandom | sha256sum | base64 | head -c "$1"; }
+genPassword() { LC_ALL=C tr -dc 'A-Za-z0-9' </dev/urandom 2>/dev/null | head -c "$1"; }
 
 # abortOperation [exit code]: 1 by default; 0 when the user cancelled
 abortOperation() {
 	output "\n${Red}The operation aborted!${Color_Off}"
 	output "${Yellow}www.parsvt.com${Color_Off}\n"
-	restoreDNS
 	exit "${1:-1}"
 }
 
 # ---- downloads ----------------------------------------------------------------
 # A copy of every third-party file is kept on our server under the same name.
-mirrorURL() { echo "http://$primarySite/modules/addons/easyservice/Installer/$1"; }
+mirrorURL() { echo "https://$primarySite/modules/addons/easyservice/Installer/$1"; }
 
 # fetchFile <dest> <url> [<url> ...]: the first URL that yields a non-empty file wins.
 fetchFile() {
@@ -704,6 +686,20 @@ fetchFile() {
 			curl -fsSL --connect-timeout 15 --max-time 1800 --retry 2 -o "$tmp" "$url" 2>/dev/null || true
 		else
 			wget -q --tries=3 --timeout=30 -O "$tmp" "$url" 2>/dev/null || true
+		fi
+		if [ ! -s "$tmp" ]; then
+			case "$url" in
+			https://files.aweb.asia/*)
+				# Legacy host: its certificate is issued for another name, so
+				# verification always fails. Retry without verification for
+				# this host only; every other host stays fully verified.
+				if command -v curl >/dev/null 2>&1; then
+					curl -kfsSL --connect-timeout 15 --max-time 1800 --retry 2 -o "$tmp" "$url" 2>/dev/null || true
+				else
+					wget --no-check-certificate -q --tries=3 --timeout=30 -O "$tmp" "$url" 2>/dev/null || true
+				fi
+				;;
+			esac
 		fi
 		if [ -s "$tmp" ]; then
 			mv -f "$tmp" "$dest"
@@ -789,7 +785,6 @@ requireDownloadTools() {
 	fi
 }
 
-isNationalInternetCapable() { [ -f /etc/almalinux-release ] && [ "$OS_MAJOR" = "9" ]; }
 
 # The supported list, plus newer versions of each listed distribution; derivatives are not on it.
 isSupportedOS() {
@@ -933,7 +928,7 @@ installTimezonedbSource() {
 	mkdir -p /tmp/timezonedb
 	(
 		cd /tmp/timezonedb &&
-			fetchFile timezonedb-2026.6.tgz "$(mirrorURL timezonedb-2026.6.tgz)" "https://pecl.php.net/get/timezonedb-2026.6.tgz" &&
+			fetchFile timezonedb-2026.6.tgz "https://pecl.php.net/get/timezonedb-2026.6.tgz" "$(mirrorURL timezonedb-2026.6.tgz)" &&
 			tar xzf timezonedb-2026.6.tgz && cd timezonedb-2026.6 &&
 			"$phpize" >/dev/null && ./configure --with-php-config="$(command -v "$phpconfig")" >/dev/null &&
 			make >/dev/null && make install >/dev/null
@@ -1056,7 +1051,7 @@ Backup and restore:
   dated sets, dumps the current database and files to safety copies
   first, then restores.
 
-CentOS 7/8 to AlmaLinux 8 (menu option 9, shown only on CentOS 7/8 without a panel):
+CentOS 7/8 to AlmaLinux 8 (menu option 8, shown only on CentOS 7/8 without a panel):
   bash parsvt.sh --convert-to-alma
   CentOS 8 / Stream 8: almalinux-deploy.sh. CentOS 7: ELevate (leapp), stops on inhibitors.
   Guards, in order: type "convert" after the backup warning, 5 GB free on /,
@@ -1073,34 +1068,43 @@ EOF
 	printSupportedOS
 }
 
-# #############################################################################
-# Original installer functions
-# #############################################################################
 output() {
 	echo -e "$1"
+}
+urlEncode() {
+	local string="$1" encoded="" char index
+	local LC_ALL=C
+	for ((index = 0; index < ${#string}; index++)); do
+		char="${string:index:1}"
+		case "$char" in
+			[a-zA-Z0-9.~_-])
+				encoded+="$char"
+				;;
+			*)
+				printf -v char '%%%02X' "'$char"
+				encoded+="$char"
+				;;
+		esac
+	done
+	printf '%s' "$encoded"
 }
 startInstallation() {
 	echo -e "\nPlease enter the item number you want to use:"
 	echo -e "[${Cyan}1${Color_Off}] ${Cyan}Install ParsVT CRM - Vtiger 8 / PHP 8.3 (recommended)${Color_Off}"
 	echo -e "[${Yellow}2${Color_Off}] ${Yellow}Install ParsVT CRM - Vtiger 7 / PHP 7.4 (DEPRECATED)${Color_Off}"
-	if isNationalInternetCapable; then
-		echo -e "[${Yellow}3${Color_Off}] ${Yellow}Install ParsVT CRM - national internet (AlmaLinux 9 only)${Color_Off}"
-	else
-		echo -e "[3] Install ParsVT CRM - national internet (AlmaLinux 9 only - not available on this server)"
-	fi
-	echo -e "[${Cyan}4${Color_Off}] ${Cyan}Repair server configurations${Color_Off}"
-	echo -e "[${Cyan}5${Color_Off}] ${Cyan}Update ionCube loader${Color_Off}"
-	echo -e "[${Cyan}6${Color_Off}] ${Cyan}Upgrade PHP to 8.3 (with dry-run & control-panel detection; run '4' after this)${Color_Off}"
-	echo -e "[${Cyan}7${Color_Off}] ${Cyan}Install ClamAV (not recommended for low-end servers)${Color_Off}"
-	echo -e "[${Cyan}8${Color_Off}] ${Cyan}Install SSL certificate${Color_Off}"
+	echo -e "[${Cyan}3${Color_Off}] ${Cyan}Repair server configurations${Color_Off}"
+	echo -e "[${Cyan}4${Color_Off}] ${Cyan}Update ionCube loader${Color_Off}"
+	echo -e "[${Cyan}5${Color_Off}] ${Cyan}Upgrade PHP to 8.3 (with dry-run & control-panel detection; run '3' after this)${Color_Off}"
+	echo -e "[${Cyan}6${Color_Off}] ${Cyan}Install ClamAV (not recommended for low-end servers)${Color_Off}"
+	echo -e "[${Cyan}7${Color_Off}] ${Cyan}Install SSL certificate${Color_Off}"
 	if canConvertToAlma; then
-		echo -e "[${Yellow}9${Color_Off}] ${Yellow}Convert CentOS 7/8 to AlmaLinux 8 (standalone — no control panel)${Color_Off}"
+		echo -e "[${Yellow}8${Color_Off}] ${Yellow}Convert CentOS 7/8 to AlmaLinux 8 (standalone — no control panel)${Color_Off}"
 	fi
 	echo -e "[${Yellow}0${Color_Off}] ${Yellow}Cancel installation${Color_Off}\n"
 	if canConvertToAlma; then
-		read -rp "Please select an action (0-9): " run
-	else
 		read -rp "Please select an action (0-8): " run
+	else
+		read -rp "Please select an action (0-7): " run
 	fi
 	if [ "$run" == "1" ]; then
 		installationType="Install"
@@ -1111,25 +1115,16 @@ startInstallation() {
 		VTIGER_VERSION="7"
 		PHP_TARGET="7.4"
 	elif [ "$run" == "3" ]; then
-		if isNationalInternetCapable; then
-			installationType="Install2"
-			VTIGER_VERSION="8"
-			PHP_TARGET="8.3"
-		else
-			echo -e "\n${Red}The national internet installer only runs on AlmaLinux 9. This server is ${OS_NAME}.${Color_Off}"
-			startInstallation
-		fi
-	elif [ "$run" == "4" ]; then
 		installationType="Repair"
-	elif [ "$run" == "5" ]; then
+	elif [ "$run" == "4" ]; then
 		installationType="ionCube"
-	elif [ "$run" == "6" ]; then
+	elif [ "$run" == "5" ]; then
 		installationType="PHP"
-	elif [ "$run" == "7" ]; then
+	elif [ "$run" == "6" ]; then
 		installationType="clamAV"
-	elif [ "$run" == "8" ]; then
+	elif [ "$run" == "7" ]; then
 		installationType="SSL"
-	elif [ "$run" == "9" ] && canConvertToAlma; then
+	elif [ "$run" == "8" ] && canConvertToAlma; then
 		installationType="Convert"
 	elif [ "$run" == "0" ]; then
 		abortOperation 0
@@ -1140,9 +1135,6 @@ startInstallation() {
 checkInternetConnection() {
 	TIMESTAMP=$(date +%s)
 	local target="8.8.8.8" rc
-	if [ "$installationType" = "Install2" ]; then
-		target="aweb.co"
-	fi
 	set +e
 	ping -c 1 -W 2 "$target" >/dev/null 2>&1
 	rc=$?
@@ -1158,24 +1150,6 @@ checkInternetConnection() {
 		echo -e "\n${Red}Internet connection is DOWN - $(date +%Y-%m-%d_%H:%M:%S_%Z) - $(($(date +%s) - $TIMESTAMP))${Color_Off}"
 		output "Please check the server's internet connection and DNS settings and run the installer again."
 		abortOperation
-	fi
-}
-setDNS() {
-	read -rp "Do you want to use Shecan as DNS during installation? (y/n): " rundns
-	if [ "$rundns" = "y" ] || [ "$rundns" = "yes" ] || [ "$rundns" = "Y" ] || [ "$rundns" = "Yes" ] || [ "$rundns" = "YES" ] || [ "$rundns" = "1" ]; then
-		mv -n /etc/resolv.conf /etc/resolv.conf.parsvt
-		echo -e "nameserver ${shecanDNS1}\nnameserver ${shecanDNS2}\n" >/etc/resolv.conf
-		# restored on every exit, including an error halfway through
-		trap restoreDNS EXIT
-	elif [ "$rundns" = "n" ] || [ "$rundns" = "no" ] || [ "$rundns" = "N" ] || [ "$rundns" = "No" ] || [ "$rundns" = "NO" ] || [ "$rundns" = "0" ]; then
-		echo -e "${Yellow}OK!${Color_Off}"
-	else
-		setDNS
-	fi
-}
-restoreDNS() {
-	if [ -e /etc/resolv.conf.parsvt ]; then
-		mv /etc/resolv.conf.parsvt /etc/resolv.conf
 	fi
 }
 getLicense() {
@@ -1204,7 +1178,7 @@ checkLicense() {
 }
 setAdminPassword() {
 	adminPWD=$(genPassword 15)
-	mysqlPWD=$(php -r "echo crypt('$adminPWD', 'ad');")
+	mysqlPWD=$(ADMINPW="$adminPWD" php -r 'echo crypt(getenv("ADMINPW"), "ad");' 2>/dev/null) || { output "${Red}Failed to generate the CRM admin password hash!${Color_Off}"; abortOperation; }
 }
 setMySQLPassword() {
 	DBPassword=$(genPassword 20)
@@ -1243,9 +1217,6 @@ restartDatabase() {
 }
 disableSELinux() {
 	local nl="\n"
-	if [ "$installationType" = "Install2" ]; then
-		nl=""
-	fi
 	if isDebianFamily || ! command -v getenforce >/dev/null 2>&1; then
 		output "${nl}${Green}SELinux is not present, skipping!${Color_Off}"
 		if command -v aa-status >/dev/null 2>&1; then
@@ -1264,7 +1235,236 @@ disableSELinux() {
 		output "${Green}SELinux successfully disabled!${Color_Off}"
 	fi
 }
+urlReachable() {
+	local url="$1" port=80
+	if command -v curl >/dev/null 2>&1; then
+		curl -fsSL --max-time 10 -o /dev/null "$url" >/dev/null 2>&1
+		return $?
+	fi
+	if command -v wget >/dev/null 2>&1; then
+		wget -q --timeout=10 --tries=1 --spider "$url" >/dev/null 2>&1
+		return $?
+	fi
+	timeout 15 bash -c '
+		url="$1"
+		CR=$(printf '\015')
+		host="${url#*://}"
+		path="/${host#*/}"
+		host="${host%%/*}"
+		port=80
+		case "$url" in
+			https://*) port=443 ;;
+		esac
+		case "$host" in
+			*:*) port="${host##*:}"; host="${host%%:*}" ;;
+		esac
+		exec 3<>"/dev/tcp/${host}/${port}" 2>/dev/null || exit 1
+		printf "GET %s HTTP/1.0\r\nHost: %s\r\n\r\n" "$path" "$host" >&3
+		IFS= read -r -t 10 line <&3 || exit 1
+		line="${line%$CR}"
+		case "$line" in
+			*" 200 "*|*" 301 "*|*" 302 "*|*" 307 "*|*" 308 "*) ;;
+			*) exit 1 ;;
+		esac
+		while IFS= read -r -t 10 line <&3; do
+			line="${line%$CR}"
+			if [ -z "$line" ]; then
+				break
+			fi
+		done
+		IFS= read -r -t 5 line <&3 || exit 1
+		exit 0
+	' _ "$url" >/dev/null 2>&1
+}
+backupRepoFiles() {
+	local f="" any=0
+	local d=""
+	d="/etc/yum.repos.d/parsvt-backup-$(date +%Y%m%d%H%M%S)"
+	for f in "$@"; do
+		[ -f "$f" ] || continue
+		if [ "$any" = "0" ]; then
+			mkdir -p "$d" 2>/dev/null || return 1
+			echo "$d"
+			any=1
+		fi
+		cp -p "$f" "$d/" 2>/dev/null || true
+	done
+	return 0
+}
+# Vault host is probed (vault.centos.org first, then its listed external
+# mirrors): some networks get 403 from CloudFront for vault.centos.org while
+# the plain mirrors work.
+applyVaultFix() {
+	local mode="${1:-auto}" vprefix="" cand="" vprobe=""
+	if [ "$mode" = "stream" ] || { [ "$mode" = "auto" ] && grep -qw "Stream" /etc/redhat-release 2>/dev/null; }; then
+		vprobe="/${major}-stream/AppStream/${ARCH}/os/repodata/repomd.xml"
+	elif [ "$mode" = "auto" ] && [ "$major" = "8" ]; then
+		vprobe="/centos/8/BaseOS/${ARCH}/os/repodata/repomd.xml"
+	else
+		vprobe="/centos/${major}/os/${ARCH}/repodata/repomd.xml"
+	fi
+	for cand in "https://vault.centos.org" "https://archive.kernel.org/centos-vault" "https://linuxsoft.cern.ch/centos-vault" "https://mirror.nsc.liu.se/centos-store"; do
+		if urlReachable "${cand}${vprobe}"; then
+			vprefix="$cand"
+			break
+		fi
+	done
+	[ -n "$vprefix" ] || vprefix="https://vault.centos.org"
+	# host and scheme first: vault over https (the http endpoint redirects to
+	# https and can answer 403 on some networks)
+	sed -i \
+		-e 's|http://mirror\.centos\.org|https://vault.centos.org|g' \
+		-e 's|https://mirror\.centos\.org|https://vault.centos.org|g' \
+		-e 's|http://vault\.centos\.org|https://vault.centos.org|g' \
+		/etc/yum.repos.d/CentOS-*.repo 2>/dev/null || true
+	if [ "$mode" = "stream" ] || { [ "$mode" = "auto" ] && grep -qw "Stream" /etc/redhat-release 2>/dev/null; }; then
+		# canonical vault path is /$releasever-stream/...; normalize every form
+		# found in the wild (incl. the old *-stream-stream bug and /centos/ prefix)
+		sed -i \
+			-e 's|vault\.centos\.org/\$contentdir/\$releasever-stream|vault.centos.org/$releasever-stream|g' \
+			-e 's|vault\.centos\.org/\$contentdir/\$releasever|vault.centos.org/$releasever-stream|g' \
+			-e 's|vault\.centos\.org/centos/\$releasever-stream|vault.centos.org/$releasever-stream|g' \
+			-e 's|vault\.centos\.org/\$releasever/\$releasever-stream|vault.centos.org/$releasever-stream|g' \
+			-e 's|vault\.centos\.org/\$releasever-stream-stream|vault.centos.org/$releasever-stream|g' \
+			-e 's|vault\.centos\.org/\$releasever/|vault.centos.org/$releasever-stream/|g' \
+			/etc/yum.repos.d/CentOS-*.repo 2>/dev/null || true
+	elif [ "$mode" = "auto" ] && [ "$major" = "8" ]; then
+		sed -i \
+			-e 's|vault\.centos\.org/\$contentdir/\$releasever|vault.centos.org/centos/$releasever|g' \
+			-e 's|vault\.centos\.org/\$releasever/|vault.centos.org/centos/$releasever/|g' \
+			/etc/yum.repos.d/CentOS-*.repo 2>/dev/null || true
+	fi
+	if [ "$vprefix" != "https://vault.centos.org" ]; then
+		sed -i "s|https://vault\.centos\.org|${vprefix}|g" /etc/yum.repos.d/CentOS-*.repo 2>/dev/null || true
+	fi
+	sed -i 's/^#.*baseurl=http/baseurl=http/g' /etc/yum.repos.d/CentOS-*.repo 2>/dev/null || true
+	sed -i 's/^#.*baseurl=https/baseurl=https/g' /etc/yum.repos.d/CentOS-*.repo 2>/dev/null || true
+	sed -i 's/^mirrorlist=http/#mirrorlist=http/g' /etc/yum.repos.d/CentOS-*.repo 2>/dev/null || true
+	sed -i 's/^metalink=http/#metalink=http/g' /etc/yum.repos.d/CentOS-*.repo 2>/dev/null || true
+	sed -i 's/^metalink=https/#metalink=https/g' /etc/yum.repos.d/CentOS-*.repo 2>/dev/null || true
+}
+# EPEL-family repos (epel, testing, next, cisco-openh264; incl. debuginfo/source sections):
+# when the Fedora metalink service is unreachable, point every section at a direct
+# mirror path taken from its own commented #baseurl (the Cisco codec repo has none
+# and lives on codecs.fedoraproject.org instead; if that host is unreachable the
+# enabled-by-default Cisco repo is disabled so dnf does not stall on it). Dead
+# mobinhost/dl baseurls are host-swapped in place. Originals are backed up first.
+fixEpelRepos() {
+	local prefix="" probe_url="" f="" bdir="" tmpf="" backed="" metalink_ok="" cand=""
+	case "$major" in
+		6|7)
+			prefix="https://ftp-stud.hs-esslingen.de/pub/Mirrors/archive.fedoraproject.org/epel"
+			;;
+		8|9|10)
+			# first reachable EPEL mirror wins (some networks cannot reach every mirror)
+			prefix="https://fedora.mirror.garr.it/epel"
+			for cand in "$prefix" "https://ftp-stud.hs-esslingen.de/pub/Mirrors/epel"; do
+				if urlReachable "${cand}/${major}/Everything/${ARCH}/repodata/repomd.xml"; then
+					prefix="$cand"
+					break
+				fi
+			done
+			;;
+		*)
+			return 0
+			;;
+	esac
+	probe_url="https://mirrors.fedoraproject.org/metalink?repo=epel-${major}&arch=$ARCH&infra=stock&content=centos"
+	for f in /etc/yum.repos.d/epel*.repo; do
+		[ -e "$f" ] || continue
+		backed=""
+		if grep -qE '^baseurl=https?://(mirror\.mobinhost\.com|dl\.fedoraproject\.org)/' "$f" 2>/dev/null; then
+			bdir=$(backupRepoFiles "$f" 2>/dev/null || true)
+			backed=1
+			sed -i "s|baseurl=https\?://mirror\.mobinhost\.com/epel/|baseurl=${prefix}/|g" "$f" 2>/dev/null || true
+			sed -i "s|baseurl=https\?://dl\.fedoraproject\.org/pub/epel/|baseurl=${prefix}/|g" "$f" 2>/dev/null || true
+			if [ "$major" = "6" ] || [ "$major" = "7" ]; then
+				sed -i "s|baseurl=${prefix}/${major}/Everything/|baseurl=${prefix}/${major}/|g" "$f" 2>/dev/null || true
+			fi
+			if [ -n "$bdir" ]; then
+				output "${Cyan}Previous repository files backed up to ${bdir}.${Color_Off}"
+			fi
+		fi
+		if grep -q '^metalink=' "$f" 2>/dev/null; then
+			if [ -z "$metalink_ok" ]; then
+				if urlReachable "$probe_url"; then
+					metalink_ok=1
+				else
+					metalink_ok=0
+				fi
+			fi
+			if [ "$metalink_ok" = "0" ]; then
+				tmpf="${f}.parsvt-tmp"
+				awk -v prefix="$prefix" -v major="$major" '
+					/^#baseurl=https?:\/\/download\.example\/pub\/epel\// {
+						pending = $0
+						sub(/^#baseurl=https?:\/\/download\.example\/pub\/epel\//, "", pending)
+						sub(/\/$/, "", pending)
+						print; next
+					}
+					/^\[/ { pending = ""; print; next }
+					/^metalink=/ {
+						if (pending != "") {
+							print "baseurl=" prefix "/" pending
+							pending = ""; next
+						}
+						if (match($0, /repo=epel-cisco-openh264-debug-[0-9]+/)) {
+							repo_no = substr($0, RSTART, RLENGTH); sub(/.*-/, "", repo_no)
+							print "baseurl=https://codecs.fedoraproject.org/openh264/epel/" repo_no "/$basearch/debug/tree"; next
+						}
+						if (match($0, /repo=epel-cisco-openh264-source-[0-9]+/)) {
+							repo_no = substr($0, RSTART, RLENGTH); sub(/.*-/, "", repo_no)
+							print "baseurl=https://codecs.fedoraproject.org/openh264/epel/" repo_no "/source/tree"; next
+						}
+						if (match($0, /repo=epel-cisco-openh264-[0-9]+/)) {
+							repo_no = substr($0, RSTART, RLENGTH); sub(/.*-/, "", repo_no)
+							print "baseurl=https://codecs.fedoraproject.org/openh264/epel/" repo_no "/$basearch/os"; next
+						}
+						if (match($0, /repo=epel-next-[0-9]+/)) {
+							repo_no = substr($0, RSTART, RLENGTH); sub(/.*-/, "", repo_no)
+							print "baseurl=" prefix "/next/" repo_no "/Everything/$basearch"; next
+						}
+						if (match($0, /repo=epel-[0-9]+/)) {
+							repo_no = substr($0, RSTART, RLENGTH); sub(/.*-/, "", repo_no)
+							if (major == 6 || major == 7) {
+								print "baseurl=" prefix "/" repo_no "/$basearch"
+							} else {
+								print "baseurl=" prefix "/" repo_no "/Everything/$basearch"
+							}
+							next
+						}
+						print; next
+					}
+					{ print }
+				' "$f" >"$tmpf" 2>/dev/null || { rm -f "$tmpf"; continue; }
+				if ! cmp -s "$tmpf" "$f"; then
+					bdir=$(backupRepoFiles "$f" 2>/dev/null || true)
+					backed=1
+					cat "$tmpf" >"$f"
+					if [ -n "$bdir" ]; then
+						output "${Cyan}Previous repository files backed up to ${bdir}.${Color_Off}"
+					fi
+				fi
+				rm -f "$tmpf"
+			fi
+		fi
+		if [ "$f" = "/etc/yum.repos.d/epel-cisco-openh264.repo" ] && grep -q '^enabled=1' "$f" 2>/dev/null; then
+			if ! urlReachable "https://codecs.fedoraproject.org/openh264/epel/${major}/${ARCH}/os/repodata/repomd.xml"; then
+				if [ -z "$backed" ]; then
+					bdir=$(backupRepoFiles "$f" 2>/dev/null || true)
+					if [ -n "$bdir" ]; then
+						output "${Cyan}Previous repository files backed up to ${bdir}.${Color_Off}"
+					fi
+				fi
+				sed -i 's/^enabled=1/enabled=0/' "$f" 2>/dev/null || true
+				output "${Yellow}epel-cisco-openh264 repository disabled: codecs.fedoraproject.org is unreachable from this server (re-enable it in $f if that changes).${Color_Off}"
+			fi
+		fi
+	done
+}
+
 updatePackage() {
+	local probe_url="" bdir=""
 	if ! isRHEL; then
 		output "\n${Cyan}Updating installed packages...${Color_Off}"
 		if pkgUpdate; then
@@ -1274,31 +1474,40 @@ updatePackage() {
 		fi
 		return 0
 	fi
+	# Repair repositories previously rewritten to the defunct mirror.mobinhost.com
+	for repo in /etc/yum.repos.d/almalinux-*.repo; do
+		[ -e "$repo" ] || continue
+		if grep -q 'mirror\.mobinhost\.com' "$repo" 2>/dev/null; then
+			output "${Cyan}Repairing $repo (previously pointed to mirror.mobinhost.com)...${Color_Off}"
+			backupRepoFiles "$repo" >/dev/null 2>&1 || true
+			sed -i 's|mirror\.mobinhost\.com|repo.almalinux.org|g; s|^#mirrorlist=|mirrorlist=|g; s|^baseurl=|#baseurl=|g' "$repo" 2>/dev/null || true
+		fi
+	done
+	fixEpelRepos
 	if grep -rnwq "/etc/redhat-release" -e "CentOS"; then
 		if ! { [ "$major" = "9" ] || [ "$major" = "10" ]; }; then
 			output "\n${Cyan}Fixing deprecated CentOS repositories...${Color_Off}"
-			set +e
-			sed -i 's/mirror.centos.org/vault.centos.org/g' /etc/yum.repos.d/CentOS-*.repo
-			sed -i 's/^#.*baseurl=http/baseurl=http/g' /etc/yum.repos.d/CentOS-*.repo
-			sed -i 's/^mirrorlist=http/#mirrorlist=http/g' /etc/yum.repos.d/CentOS-*.repo
-			set -e
-			output "${Green}Deprecated CentOS repositories successfully fixed!${Color_Off}"
-		fi
-	fi
-	if [ "$installationType" = "Install2" ]; then
-		if grep -rnwq "/etc/redhat-release" -e "AlmaLinux"; then
-			output "\n${Cyan}Fixing AlmaLinux repositories...${Color_Off}"
-			sed -i 's/repo.almalinux.org/mirror.mobinhost.com/g' /etc/yum.repos.d/almalinux-*.repo
-			sed -i 's/^#.*baseurl=http/baseurl=http/g' /etc/yum.repos.d/almalinux-*.repo
-			sed -i 's/^mirrorlist=http/#mirrorlist=http/g' /etc/yum.repos.d/almalinux-*.repo
-			fixNationalMirrors
-			output "${Green}AlmaLinux repositories successfully fixed!${Color_Off}"
+			if grep -rnwq "/etc/redhat-release" -e "Stream"; then
+				probe_url="https://mirrors.centos.org/metalink?repo=centos-stream-${major}&arch=$ARCH&infra=stock&content=centos-stream"
+			else
+				probe_url="http://mirrorlist.centos.org/?release=${major}&arch=$ARCH&repo=os&infra=stock"
+			fi
+			if urlReachable "$probe_url"; then
+				output "${Green}Default CentOS repositories are reachable; skipping the vault rewrite.${Color_Off}"
+			else
+				bdir=$(backupRepoFiles /etc/yum.repos.d/CentOS-*.repo 2>/dev/null || true)
+				applyVaultFix auto
+				if [ -n "$bdir" ]; then
+					output "${Cyan}Previous repository files backed up to ${bdir}.${Color_Off}"
+				fi
+				output "${Green}Deprecated CentOS repositories successfully fixed!${Color_Off}"
+			fi
 		fi
 	fi
 	# CentOS 7/8 and Stream 8 are end of life and served from the vault; the
-	# supported way off them is option 9 (AlmaLinux 8), not CentOS Stream.
+	# supported way off them is option 8 (AlmaLinux 8), not CentOS Stream.
 	if canConvertToAlma; then
-		output "${Yellow}${OS_NAME} is end of life. Consider converting to AlmaLinux 8 first (menu option 9).${Color_Off}"
+		output "${Yellow}${OS_NAME} is end of life. Consider converting to AlmaLinux 8 first (menu option 8).${Color_Off}"
 	fi
 	output "\n${Cyan}Updating installed packages...${Color_Off}"
 	yum install $DNF_SKIP dnf dnf-plugins-core -y
@@ -1325,7 +1534,7 @@ installIonCube() {
 	local phpcmd archive work
 	archive=$(ionCubeArchive)
 	work=$(mktemp -d)
-	if ! fetchFile "$work/$archive" "$(mirrorURL "$archive")" "https://downloads.ioncube.com/loader_downloads/$archive" ||
+	if ! fetchFile "$work/$archive" "https://downloads.ioncube.com/loader_downloads/$archive" "$(mirrorURL "$archive")" ||
 		! tar xzf "$work/$archive" -C "$work"; then
 		rm -rf "$work"
 		output "${Red}The ionCube loader archive could not be downloaded.${Color_Off}"
@@ -1360,7 +1569,7 @@ installTimezonedb() {
 		return 0
 	fi
 	output "${Cyan}Installing timezonedb extension...${Color_Off}"
-	if ! fetchFile /tmp/timezonedb-2026.6.tgz "$(mirrorURL timezonedb-2026.6.tgz)" "https://pecl.php.net/get/timezonedb-2026.6.tgz" ||
+	if ! fetchFile /tmp/timezonedb-2026.6.tgz "https://pecl.php.net/get/timezonedb-2026.6.tgz" "$(mirrorURL timezonedb-2026.6.tgz)" ||
 		! pear install -f /tmp/timezonedb-2026.6.tgz; then
 		rm -f /tmp/timezonedb-2026.6.tgz
 		output "${Yellow}timezonedb could not be installed; PHP uses its own time zone data.${Color_Off}\n"
@@ -1466,6 +1675,7 @@ installJava() {
 	output "${Cyan}Installing Java libraries...${Color_Off}"
 	for kind in jdk jre; do
 		rpmInstallFrom "$kind-8u$JavaVersion-linux-$jarch.rpm" \
+			"https://files.aweb.asia/JAVA/$kind-8u$JavaVersion-linux-$jarch.rpm" \
 			"http://files.aweb.asia/JAVA/$kind-8u$JavaVersion-linux-$jarch.rpm" \
 			"$(mirrorURL "$kind-8u$JavaVersion-linux-$jarch.rpm")" || true
 	done
@@ -1512,6 +1722,11 @@ openPorts() {
 	output "${Green}Required firewall ports successfully opened!${Color_Off}"
 }
 mysqlConnection() {
+	dbtries=$((dbtries + 1))
+	if [ "$dbtries" -gt 3 ]; then
+		output "${Red}Too many failed database connection attempts.${Color_Off}"
+		abortOperation
+	fi
 	read -rp "Enter your MySQL hostname (default: $(tput bold)localhost$(tput sgr0)): " mysql_db_host
 	DBHOST="${mysql_db_host:=localhost}"
 	read -rp "Enter your MySQL username (default: $(tput bold)root$(tput sgr0)): " mysql_root_name
@@ -1534,7 +1749,7 @@ mysqlConnection() {
 		output "Database password: ${Yellow}${DBPassword}${Color_Off}"
 		output "Database name: ${Yellow}${DBNAME}${Color_Off}\n"
 		output "Setting up your new database..."
-		mysql -h "$DBHOST" -u "$DBUSER" -p"$DBPassword" --default-character-set=utf8mb4 --silent -e "CREATE DATABASE IF NOT EXISTS \`${DBNAME}\` CHARACTER SET 'utf8mb4' COLLATE 'utf8mb4_unicode_ci';"
+		MYSQL_PWD="$DBPassword" mysql -h "$DBHOST" -u "$DBUSER" --default-character-set=utf8mb4 --silent -e "CREATE DATABASE IF NOT EXISTS \`${DBNAME}\` CHARACTER SET 'utf8mb4' COLLATE 'utf8mb4_unicode_ci';"
 		output "${Green}Database successfully created!${Color_Off}\n"
 	else
 		output "${Red}$mysqlresult${Color_Off}"
@@ -1549,12 +1764,16 @@ sslDomain() {
 		sslDomain
 		return
 	fi
-	staticip=$(curl -fsS --connect-timeout 10 "http://$primarySite/ip.php" 2>/dev/null || true)
+	staticip=$(curl -fsS --connect-timeout 10 "https://$primarySite/ip.php" 2>/dev/null || true)
 	if [ -z "$staticip" ]; then
 		staticip=$(getAllIPs | awk '{print $1}')
 	fi
 	read -rp "Are you sure you have created a DNS (A record) to connect the domain $(tput bold)${domain}$(tput sgr0) to the static IP $(tput bold)${staticip}$(tput sgr0)? (y/n): " confirmdomain
 	if [ "$confirmdomain" = "y" ] || [ "$confirmdomain" = "yes" ] || [ "$confirmdomain" = "Y" ] || [ "$confirmdomain" = "Yes" ] || [ "$confirmdomain" = "YES" ] || [ "$confirmdomain" = "1" ]; then
+		if [ -e "/var/www/$domain" ] && [ ! -L "/var/www/$domain" ]; then
+			output "${Red}/var/www/$domain already exists and it is not a symbolic link!${Color_Off}"
+			abortOperation
+		fi
 		if [ ! -L "/var/www/$domain" ]; then
 			ln -s /var/www/html "/var/www/$domain"
 		fi
@@ -1588,9 +1807,7 @@ function string_replace {
 	echo "${1/\/\//$2}"
 }
 
-# #############################################################################
-# Shared install steps (formerly repeated in the install, repair and ionCube paths)
-# #############################################################################
+# Shared install steps
 installPHPRepository() {
 	local file="/etc/yum.repos.d/remi.repo" pm
 	if isDebianFamily; then
@@ -1608,14 +1825,15 @@ installPHPRepository() {
 				"https://rpms.remirepo.net/fedora/remi-release-${OS_MAJOR}.rpm" "$(mirrorURL "remi-release-fedora-${OS_MAJOR}.rpm")" || true
 		else
 			rhelEnableCRB
-			rpmInstallFrom "epel-release-latest-$major.noarch.rpm" "$(mirrorURL "epel-release-latest-$major.noarch.rpm")" \
-				"https://dl.fedoraproject.org/pub/epel/epel-release-latest-$major.noarch.rpm" || true
+			# upstream first; our mirror copy is the fallback if upstream is unreachable
+			rpmInstallFrom "epel-release-latest-$major.noarch.rpm" \
+				"https://dl.fedoraproject.org/pub/epel/epel-release-latest-$major.noarch.rpm" "$(mirrorURL "epel-release-latest-$major.noarch.rpm")" || true
 			if [ "$major" = "9" ]; then
-				rpmInstallFrom "epel-next-release-latest-$major.noarch.rpm" "$(mirrorURL "epel-next-release-latest-$major.noarch.rpm")" \
-					"https://dl.fedoraproject.org/pub/epel/epel-next-release-latest-$major.noarch.rpm" || true
+				rpmInstallFrom "epel-next-release-latest-$major.noarch.rpm" \
+					"https://dl.fedoraproject.org/pub/epel/epel-next-release-latest-$major.noarch.rpm" "$(mirrorURL "epel-next-release-latest-$major.noarch.rpm")" || true
 			fi
-			rpmInstallFrom "remi-release-$major.rpm" "$(mirrorURL "remi-release-$major.rpm")" \
-				"https://rpms.remirepo.net/enterprise/remi-release-$major.rpm" || true
+			rpmInstallFrom "remi-release-$major.rpm" \
+				"https://rpms.remirepo.net/enterprise/remi-release-$major.rpm" "$(mirrorURL "remi-release-$major.rpm")" || true
 		fi
 	fi
 	if [ ! -f "$file" ]; then
@@ -1623,15 +1841,13 @@ installPHPRepository() {
 		output "Please check the server's internet connection and DNS settings and run the installer again."
 		abortOperation
 	fi
-	if [ "$installationType" = "Install2" ] && grep -rnwq "/etc/redhat-release" -e "AlmaLinux"; then
-		fixNationalMirrors
-	fi
 	# replaces --enablerepo=powertools/crb, which is fatal on RHEL and Oracle Linux
 	rhelEnableCRB
 	$pm install --enablerepo=remi $DNF_SKIP epel-release perl perl-Net-SSLeay openssl perl-IO-Tty perl-Encode-Detect htop iotop perl-Digest-MD5 perl-Digest-SHA proxychains-ng -y
 	if [ "$major" = "9" ]; then
 		dnf install --enablerepo=remi $DNF_SKIP epel-next-release -y || true
 	fi
+	fixEpelRepos
 	output "${Green}Remi repository successfully installed!${Color_Off}\n"
 }
 
@@ -1718,6 +1934,15 @@ checkPHPAndIonCube() {
 		output "Press Ctrl+C within the next 10 seconds to cancel the installation."
 		sleep 10
 	fi
+	if [ "$mode" = "install" ]; then
+		askAppDir
+		SETUPDIR="/var/www/html/$app_dir"
+		SETUPDIR=$(string_replace "$SETUPDIR" "/")
+		SETUPDIR=$(string_replace "$SETUPDIR" "/")
+		mkdir -p "$SETUPDIR"
+		rm -rf "${SETUPDIR:?}"/*
+		output "\nYour application will be installed in ${Yellow}${SETUPDIR}${Color_Off}.\n"
+	fi
 	output "Checking the ionCube loader version..."
 	set +e
 	IONCUBE_VERSION=$($phpcmd -r "error_reporting(0); echo ioncube_loader_version();")
@@ -1732,16 +1957,7 @@ checkPHPAndIonCube() {
 	case "$IONCUBE_VER" in
 	Ok)
 		output "Current ionCube loader version: ${Green}${IONCUBE_VERSION}${Color_Off}\n"
-		if [ "$mode" = "install" ]; then
-			askAppDir
-			SETUPDIR="/var/www/html/$app_dir"
-			SETUPDIR=$(string_replace "$SETUPDIR" "/")
-			SETUPDIR=$(string_replace "$SETUPDIR" "/")
-			mkdir -p "$SETUPDIR"
-			rm -rf "${SETUPDIR:?}"/*
-			output "\nYour application will be installed in ${Yellow}${SETUPDIR}${Color_Off}.\n"
-		elif [ "$mode" = "ioncube" ]; then
-			restoreDNS
+		if [ "$mode" = "ioncube" ]; then
 			exit
 		fi
 		;;
@@ -1798,7 +2014,7 @@ installMariaDB() {
 	restartDatabase
 	restartApache
 	svcEnable mariadb
-	mysqladmin -uroot create "$DBNAME"
+	mysqladmin -uroot create "$DBNAME" 2>/dev/null || true
 	if command -v mariadb-secure-installation >/dev/null 2>&1; then
 		secure_bin="mariadb-secure-installation"
 	fi
@@ -1831,11 +2047,11 @@ expect eof
 ")
 	echo "$SECURE_MYSQL"
 	# expect depends on the exact prompts of each MariaDB release: verify, and set it directly if needed
-	if ! mysql -u root -p"$DBPassword" -e "SELECT 1" >/dev/null 2>&1; then
+	if ! MYSQL_PWD="$DBPassword" mysql -u root -e "SELECT 1" >/dev/null 2>&1; then
 		output "${Yellow}Setting the MariaDB root password directly...${Color_Off}"
 		# --force: on MariaDB 10.4+ mysql.user is a view and the DELETE fails; the rest still runs
 		mysql --force -u root -e "SET PASSWORD FOR 'root'@'localhost' = PASSWORD('$DBPassword'); DELETE FROM mysql.user WHERE User=''; DROP DATABASE IF EXISTS test; FLUSH PRIVILEGES;" >/dev/null 2>&1 || true
-		if ! mysql -u root -p"$DBPassword" -e "SELECT 1" >/dev/null 2>&1; then
+		if ! MYSQL_PWD="$DBPassword" mysql -u root -e "SELECT 1" >/dev/null 2>&1; then
 			output "${Red}The MariaDB root password could not be set. It is in /root/mysql.txt; set it by hand and run Repair.${Color_Off}"
 			abortOperation
 		fi
@@ -1849,8 +2065,8 @@ expect eof
 	restartDatabase
 	output "${Green}MySQL (MariaDB) successfully installed!${Color_Off}\n"
 	output "${Cyan}Creating database...${Color_Off}"
-	mysql -u "$DBUSER" -p"$DBPassword" --default-character-set=utf8mb4 --silent -e "CREATE DATABASE IF NOT EXISTS \`${DBNAME}\` CHARACTER SET 'utf8mb4' COLLATE 'utf8mb4_unicode_ci';"
-	mysql -u "$DBUSER" -p"$DBPassword" --default-character-set=utf8mb4 --silent -e "ALTER DATABASE \`${DBNAME}\` CHARACTER SET 'utf8mb4' COLLATE 'utf8mb4_unicode_ci';"
+	MYSQL_PWD="$DBPassword" mysql -u "$DBUSER" --default-character-set=utf8mb4 --silent -e "CREATE DATABASE IF NOT EXISTS \`${DBNAME}\` CHARACTER SET 'utf8mb4' COLLATE 'utf8mb4_unicode_ci';"
+	MYSQL_PWD="$DBPassword" mysql -u "$DBUSER" --default-character-set=utf8mb4 --silent -e "ALTER DATABASE \`${DBNAME}\` CHARACTER SET 'utf8mb4' COLLATE 'utf8mb4_unicode_ci';"
 	output "${Green}Database successfully created!${Color_Off}\n"
 }
 
@@ -1885,23 +2101,23 @@ installVtiger() {
 	if [ "$INSTALLTYPE" = "Exist" ]; then
 		(
 			echo 'SET foreign_key_checks = 0;'
-			(mysqldump -h "$DBHOST" -u "$DBUSER" -p"$DBPassword" --add-drop-table --no-data "$DBNAME" | grep ^DROP)
+			(MYSQL_PWD="$DBPassword" mysqldump -h "$DBHOST" -u "$DBUSER" --add-drop-table --no-data "$DBNAME" | grep ^DROP)
 			echo 'SET foreign_key_checks = 1;'
 		) |
-			mysql -h "$DBHOST" -u "$DBUSER" -p"$DBPassword" -b "$DBNAME" --default-character-set=utf8mb4 --silent
+			MYSQL_PWD="$DBPassword" mysql -h "$DBHOST" -u "$DBUSER" -b "$DBNAME" --default-character-set=utf8mb4 --silent
 	fi
-	mysql -h "$DBHOST" -u "$DBUSER" -p"$DBPassword" "$DBNAME" --default-character-set=utf8mb4 --silent <"$SETUPDIR/test/data/tmp/database.sql"
+	MYSQL_PWD="$DBPassword" mysql -h "$DBHOST" -u "$DBUSER" "$DBNAME" --default-character-set=utf8mb4 --silent <"$SETUPDIR/test/data/tmp/database.sql"
 	setAdminPassword
-	mysql -h "$DBHOST" -u "$DBUSER" -p"$DBPassword" "$DBNAME" --default-character-set=utf8mb4 --silent -e "UPDATE vtiger_users SET user_password = '$mysqlPWD', crypt_type = '' WHERE id = '1';
+	MYSQL_PWD="$DBPassword" mysql -h "$DBHOST" -u "$DBUSER" "$DBNAME" --default-character-set=utf8mb4 --silent -e "UPDATE vtiger_users SET user_password = '$mysqlPWD', crypt_type = '' WHERE id = '1';
 		UPDATE vtiger_users SET accesskey = UPPER(SUBSTRING(MD5(RAND()) FROM 1 FOR 16)) WHERE id = 1;
 		TRUNCATE vtiger_crmsetup;
 		TRUNCATE vtiger_loginhistory;"
 	CRMURL="$ETH_DEV/$app_dir"
 	CRMURL=$(string_replace "$CRMURL" "/")
-	if ! wget -q -o /dev/null -O /dev/null "http://$CRMURL/_install.php?db_hostname=$DBHOST&db_name=$DBNAME&db_username=$DBUSER&db_password=$DBPassword"; then
+	if ! wget -q -o /dev/null -O /dev/null "http://$CRMURL/_install.php?db_hostname=$(urlEncode "$DBHOST")&db_name=$(urlEncode "$DBNAME")&db_username=$(urlEncode "$DBUSER")&db_password=$(urlEncode "$DBPassword")"; then
 		output "${Yellow}http://$CRMURL/_install.php did not answer correctly; check Apache/PHP and the CRM configuration.${Color_Off}"
 	fi
-	if ! wget -q -o /dev/null -O /dev/null "http://$CRMURL/_extensions.php?token=${RESPONSES[1]}"; then
+	if ! wget -q -o /dev/null -O /dev/null "http://$CRMURL/_extensions.php?token=$(urlEncode "${RESPONSES[1]}")"; then
 		output "${Yellow}http://$CRMURL/_extensions.php did not answer correctly; the extensions may need to be activated by hand.${Color_Off}"
 	fi
 	cronAdd "http://$CRMURL/vtigercron.php" "*/15 * * * * wget --no-check-certificate --spider \"http://$CRMURL/vtigercron.php\" >/dev/null 2>&1"
@@ -2021,7 +2237,8 @@ umask 077
 # ---------------------------------------------------------------------------
 DB_HOST="@@DB_HOST@@"
 DB_USER="@@DB_USER@@"
-DB_PASS="$(printf '%s' '@@DB_PASS_B64@@' | base64 -d)"          # TODO: move to ~/.my.cnf for production
+DB_PASS="$(printf '%s' '@@DB_PASS_B64@@' | base64 -d)"
+export MYSQL_PWD="$DB_PASS"          # TODO: move to ~/.my.cnf for production
 DB_NAME="@@DB_NAME@@"
 WEB_DIR="@@WEB_DIR@@"
 BACKUP_DIR="@@BACKUP_DIR@@"
@@ -2108,7 +2325,7 @@ log "=== Backup started ==="
 # the database server down with it. The estimate is deliberately high:
 # raw database size + web directory size + RESERVE_MB.
 # ---------------------------------------------------------------------------
-db_kb=$(mysql --host="$DB_HOST" --user="$DB_USER" --password="$DB_PASS" -N -B \
+db_kb=$(mysql --host="$DB_HOST" --user="$DB_USER" -N -B \
     --execute="SELECT COALESCE(SUM(data_length+index_length),0) DIV 1024 FROM information_schema.tables WHERE table_schema='${DB_NAME}';" \
     2>/dev/null || echo 0)
 web_kb=$( { du -sk "$WEB_DIR" 2>/dev/null || true; } | awk '{print $1}')
@@ -2131,7 +2348,7 @@ log "Dumping database: ${DB_NAME}"
 mysqldump \
     --host="$DB_HOST" \
     --user="$DB_USER" \
-    --password="$DB_PASS" \
+    \
     --single-transaction \
     --quick \
     --default-character-set=utf8mb4 \
@@ -2233,7 +2450,8 @@ umask 077   # safety copies hold the full database: readable by root only
 # ---------------------------------------------------------------------------
 DB_HOST="@@DB_HOST@@"
 DB_USER="@@DB_USER@@"
-DB_PASS="$(printf '%s' '@@DB_PASS_B64@@' | base64 -d)"          # TODO: move to ~/.my.cnf for production
+DB_PASS="$(printf '%s' '@@DB_PASS_B64@@' | base64 -d)"
+export MYSQL_PWD="$DB_PASS"          # TODO: move to ~/.my.cnf for production
 DB_NAME="@@DB_NAME@@"
 WEB_DIR="@@WEB_DIR@@"
 BACKUP_DIR="@@BACKUP_DIR@@"
@@ -2305,7 +2523,7 @@ select_backup() {
 # ---------------------------------------------------------------------------
 confirm() {
     local counts tables rows web_size
-    counts=$(mysql --host="$DB_HOST" --user="$DB_USER" --password="$DB_PASS" -N -B \
+    counts=$(mysql --host="$DB_HOST" --user="$DB_USER" -N -B \
         --execute="SELECT COUNT(*), COALESCE(SUM(TABLE_ROWS),0) FROM information_schema.tables WHERE table_schema='${DB_NAME}';" 2>/dev/null || echo "unknown unknown")
     tables=$(echo "$counts" | awk '{print $1}')
     rows=$(echo "$counts" | awk '{print $2}')
@@ -2336,12 +2554,12 @@ restore_database() {
     log "Starting database restore from: ${CHOSEN_DB}"
 
     # Safety dump of the current database; skipped when it does not exist yet
-    existing=$(mysql --host="$DB_HOST" --user="$DB_USER" --password="$DB_PASS" -N -B \
+    existing=$(mysql --host="$DB_HOST" --user="$DB_USER" -N -B \
         --execute="SHOW DATABASES LIKE '${DB_NAME}';")
     if [[ "$existing" == "$DB_NAME" ]]; then
         SAFETY_DB="${BACKUP_DIR}/parsvt-db-prerestore-${STAMP}.sql.gz"
         log "Dumping current database to safety copy: ${SAFETY_DB}"
-        mysqldump --host="$DB_HOST" --user="$DB_USER" --password="$DB_PASS" \
+        mysqldump --host="$DB_HOST" --user="$DB_USER" \
             --single-transaction --quick --default-character-set=utf8mb4 \
             "$DB_NAME" | gzip -9 > "$SAFETY_DB"
     fi
@@ -2350,7 +2568,7 @@ restore_database() {
     mysql \
         --host="$DB_HOST" \
         --user="$DB_USER" \
-        --password="$DB_PASS" \
+        \
         --execute="DROP DATABASE IF EXISTS \`${DB_NAME}\`; \
                    CREATE DATABASE \`${DB_NAME}\` \
                    CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;"
@@ -2362,7 +2580,7 @@ restore_database() {
     } | mysql \
         --host="$DB_HOST" \
         --user="$DB_USER" \
-        --password="$DB_PASS" \
+        \
         "$DB_NAME"
 
     log "Database restore complete."
@@ -2438,7 +2656,7 @@ installWebmin() {
 		fi
 		rm -f /tmp/webmin-key.asc
 		if ! dpkg -s webmin >/dev/null 2>&1 &&
-			fetchFile "$deb" "$(mirrorURL "webmin_${WEBMIN_VERSION}_all.deb")" "https://webmin.com/download/deb/webmin-current.deb"; then
+			fetchFile "$deb" "https://webmin.com/download/deb/webmin-current.deb" "$(mirrorURL "webmin_${WEBMIN_VERSION}_all.deb")"; then
 			aptGet install "$deb" || true
 			rm -f "$deb"
 		fi
@@ -2447,8 +2665,8 @@ installWebmin() {
 			return 0
 		fi
 	else
-		rpmInstallFrom "webmin-${WEBMIN_VERSION}-1.noarch.rpm" "$(mirrorURL "webmin-${WEBMIN_VERSION}-1.noarch.rpm")" \
-			"https://webmin.com/download/rpm/webmin-current.rpm" || true
+		rpmInstallFrom "webmin-${WEBMIN_VERSION}-1.noarch.rpm" \
+			"https://webmin.com/download/rpm/webmin-current.rpm" "$(mirrorURL "webmin-${WEBMIN_VERSION}-1.noarch.rpm")" || true
 		if ! rpm -q webmin >/dev/null 2>&1; then
 			output "${Yellow}Webmin could not be installed. Install it by hand if you need it.${Color_Off}\n"
 			return 0
@@ -2457,15 +2675,13 @@ installWebmin() {
 	output "${Green}Webmin successfully installed!${Color_Off}\n"
 }
 
-# #############################################################################
-# CentOS 7/8 -> AlmaLinux 8 (menu option 9 / --convert-to-alma)
-# #############################################################################
+# CentOS 7/8 -> AlmaLinux 8 (menu option 8 / --convert-to-alma)
 CONVERT_MIN_ROOT_MB=5120
 # /boot checks apply to the CentOS 7 (ELevate) path only: almalinux-deploy installs no new kernel
 CONVERT_EL7_WARN_BOOT_SIZE_MB=512
 CONVERT_EL7_MIN_BOOT_FREE_MB=200
 ALMA_DEPLOY_URL="https://raw.githubusercontent.com/AlmaLinux/almalinux-deploy/master/almalinux-deploy.sh"
-ELEVATE_RELEASE_URL="http://repo.almalinux.org/elevate/elevate-release-latest-el7.noarch.rpm"
+ELEVATE_RELEASE_URL="https://repo.almalinux.org/elevate/elevate-release-latest-el7.noarch.rpm"
 EL7_BASE_REPO_URL="https://el7.repo.almalinux.org/centos/CentOS-Base.repo"
 
 canConvertToAlma() { [ "$OS_ID" = "centos" ] && { [ "$OS_MAJOR" = "7" ] || [ "$OS_MAJOR" = "8" ]; } && [ "$PANEL" = "none" ]; }
@@ -2502,7 +2718,7 @@ convertCentOS8() {
 		rm -f "$deploy"
 		exit 1
 	fi
-	# CentOS Stream 8 (what the ParsVT installer converts CentOS 8 to) needs --downgrade
+	# CentOS Stream 8 needs --downgrade with almalinux-deploy.sh
 	case "$OS_NAME" in *Stream*) flags="-d" ;; esac
 	output "${Cyan}Running almalinux-deploy.sh ${flags}...${Color_Off}"
 	# shellcheck disable=SC2086
@@ -2615,104 +2831,14 @@ convertToAlma() {
 	fi
 }
 
-# #############################################################################
-# PHP upgrader - merged from parsvt-php83-upgrade.txt
-# #############################################################################
-# Program: ParsVT - Upgrade PHP to 8.3
-# Developer: Hamid Rabiei
-# Purpose: step 3 of the Vtiger 7.x to 8.4.0 migration
-# #############################################################################
+# PHP upgrader (--php-upgrade, menu option 5)
 #
-# WHY THIS IS NOT RUN BY THE CRM
-#
-# The migration wizard shows this step as "Awaiting manual completion" on
-# purpose. It prints the command; it never runs it. Four reasons, and the
-# last one is the one that matters:
-#
-#   1. Upgrading PHP restarts httpd and php-fpm. That kills the PHP process
-#      serving the request that asked for the upgrade, so the wizard would
-#      lose the connection halfway and never learn how it ended.
-#   2. It needs root. The web server user must not have root, and giving it
-#      root so a CRM can upgrade PHP is a worse problem than the one it
-#      solves.
-#   3. A failed PHP upgrade takes the site down. The UI you would use to fix
-#      it is the thing that is down.
-#   4. Every ParsVT module is ionCube encoded. The loader is built per PHP
-#      minor version, so the moment PHP changes, every encoded file stops
-#      working until a matching loader is in place - including the migration
-#      module itself. A tool that disables itself partway cannot finish its
-#      own job.
-#
-# So: run this over SSH, as root, with the CRM closed.
-#
-# -----------------------------------------------------------------------------
-# WHERE THE MIGRATION STEP SENDS PEOPLE
-# -----------------------------------------------------------------------------
-#
-# This file is published as:
-#
-#   https://aweb.co/modules/addons/easyservice/Installer/parsvt-php83-upgrade.txt
-#
-# and the PHP upgrade step prints the line below - but only on a server with
-# no control panel and a RHEL-like operating system:
-#
-#   bash <(curl -sSL https://aweb.co/modules/addons/easyservice/Installer/parsvt-php83-upgrade.txt)
-#
-# That decision is made by modules/ParsVT/helpers/ServerProfile.php, which
-# prints no command at all unless it has positively established the server
-# type. Keep the two in step: the URL above is also a constant in that file
-# (ParsVT_ServerProfile_Helper::INSTALLER_URL), and the panel instructions in
-# the "a control panel owns PHP" section below are duplicated there - this
-# script is not on the customer's machine at the moment the step is shown, so
-# the text has to exist in both places.
-#
-# MERGED: the upgrader now runs as `parsvt.sh --php-upgrade`; the old URL
-# needs a shim that runs this script with --php-upgrade (see the release notes).
-#
-# One caveat about that one-liner. Process substitution hides a download
-# failure: if curl cannot reach the site, bash is handed an empty file, runs
-# nothing and exits 0, which looks exactly like success. The step offers a
-# two-step form beside it for that reason:
-#
-#   curl -fsSL <url> -o /root/parsvt-php83-upgrade.sh
-#   bash /root/parsvt-php83-upgrade.sh
-#
-# -----------------------------------------------------------------------------
-# WHAT IT DOES
-# -----------------------------------------------------------------------------
-#
-#   --check     the default. Detects the server and reports. Changes nothing.
-#   --dry-run   prints every command it would run, runs none of them.
-#   --upgrade   does it.
-#
-# On a server with cPanel, DirectAdmin, Plesk, CyberPanel, Hestia or aaPanel it refuses to
-# touch anything and prints the panel's own way of changing the PHP version,
-# because those panels manage PHP themselves and a dnf upgrade behind their
-# back breaks them.
-#
-# -----------------------------------------------------------------------------
-# USAGE
-# -----------------------------------------------------------------------------
-#   bash parsvt.sh --php-upgrade                    detect and report
-#   bash parsvt.sh --php-upgrade --dry-run          show the plan
-#   bash parsvt.sh --php-upgrade --upgrade          do it
-#   bash parsvt.sh --php-upgrade --check --json     machine readable report
-#
-#   --target=8.3        PHP version to install (default 8.3)
-#   --root=PATH         CRM directory (default /var/www/html)
-#   --yes               do not ask for confirmation
-#   --no-ioncube        skip the loader step. Only if you install it yourself.
-#   --json              report as JSON. Implies --check.
-#
-# Exit codes
-#   0  success, or a clean report
-#   1  the upgrade failed
-#   2  bad invocation, or not root
-#   3  a control panel manages PHP here, so this script will not
-#   4  the operating system is not one this script can upgrade
-#   5  preconditions not met (no CRM found, no repository, no network)
-#
-# #############################################################################
+# Run manually over SSH as root with the CRM closed: upgrading PHP restarts
+# httpd/php-fpm, needs root, and every ParsVT module is ionCube-encoded per
+# PHP minor version - encoded files stop working until the matching loader
+# is installed. The panel instructions below are duplicated in
+# ServerProfile.php (ParsVT_ServerProfile_Helper); keep the two in step.
+# Usage and exit codes: bash parsvt.sh --help
 
 TARGET="8.3"
 CRM_ROOT="/var/www/html"
@@ -2762,9 +2888,7 @@ phpUpgradeParseArgs() {
 	CRM_ROOT="${CRM_ROOT%/}"
 }
 
-# -----------------------------------------------------------------------------
 # Detection
-# -----------------------------------------------------------------------------
 # Every value below is read, never assumed. The report is the point of this
 # script even when it does not upgrade anything: the migration wizard cannot
 # know what kind of server it is on, and guessing wrong here means telling a
@@ -2839,9 +2963,7 @@ phpUpgradeJSON() {
 	printf '\n}\n'
 }
 
-# -----------------------------------------------------------------------------
 # Report
-# -----------------------------------------------------------------------------
 phpUpgradeReport() {
 	out "${Cyan}ParsVT - Upgrade PHP to ${TARGET}${Color_Off}"
 	out ""
@@ -2869,9 +2991,7 @@ phpUpgradeReport() {
 	fi
 }
 
-# -----------------------------------------------------------------------------
 # A control panel owns PHP. Stop.
-# -----------------------------------------------------------------------------
 phpUpgradePanelStop() {
 	out "${Yellow}$PANEL_NAME manages PHP on this server.${Color_Off}"
 	out ""
@@ -2967,9 +3087,7 @@ installerPanelStop() {
 	exit 3
 }
 
-# -----------------------------------------------------------------------------
 # Not a system this script knows how to upgrade
-# -----------------------------------------------------------------------------
 phpUpgradeOSCheck() {
 	if [ "$OS_FAMILY" = "unknown" ] || [ "$PKG_MGR" = "none" ]; then
 		out "${Yellow}This script does not know how to upgrade PHP on this system.${Color_Off}"
@@ -3010,9 +3128,7 @@ phpUpgradeOSCheck() {
 	fi
 }
 
-# -----------------------------------------------------------------------------
 # Preconditions for the real thing
-# -----------------------------------------------------------------------------
 phpUpgradePreconditions() {
 	PROBLEMS=0
 	if [ "$CRM_FOUND" = "no" ]; then
@@ -3030,7 +3146,7 @@ phpUpgradePreconditions() {
 		out ""
 		if [ "$IONCUBE" = "no" ]; then
 			out "${Red}The loader is missing. Every encoded module is dead until it"
-			out "is installed.${Color_Off} Run the ionCube option (5) of this script, or"
+			out "is installed.${Color_Off} Run the ionCube option (4) of this script, or"
 			out "install it by hand."
 			exit 5
 		fi
@@ -3050,9 +3166,7 @@ phpUpgradePreconditions() {
 	fi
 }
 
-# -----------------------------------------------------------------------------
 # The plan
-# -----------------------------------------------------------------------------
 phpUpgradePackages() {
 	if isRHEL; then
 		PHP_PKGS="php php-cli php-common php-mysqlnd php-curl php-xml php-mbstring"
@@ -3114,11 +3228,11 @@ PLAN
   rpm -qa 'php*' > $BACKUP_DIR/php-packages-before.txt # and what was installed
 
   $PKG_MGR install -y epel-release
-  $PKG_MGR install -y remi-release-${OS_MAJOR}.rpm     # ${PRIMARY_SITE} mirror first, else rpms.remirepo.net
+  $PKG_MGR install -y remi-release-${OS_MAJOR}.rpm     # rpms.remirepo.net first, else ${PRIMARY_SITE} mirror
 $php_steps
 
   # ionCube loader for ${TARGET}, into the new extension_dir
-  # downloaded from ${PRIMARY_SITE}, placed as /etc/php.d/00-ioncube.ini
+  # downloaded from ioncube.com (else the ${PRIMARY_SITE} mirror), placed as /etc/php.d/00-ioncube.ini
   # timezonedb rebuilt for ${TARGET} if php.ini loads it
 
   # php.ini settings re-applied: memory_limit, max_execution_time,
@@ -3157,9 +3271,7 @@ phpUpgradeDryRun() {
 	exit 0
 }
 
-# -----------------------------------------------------------------------------
 # Upgrade
-# -----------------------------------------------------------------------------
 run() {
 	out "  ${Cyan}\$ $*${Color_Off}"
 	if ! "$@"; then
@@ -3229,7 +3341,7 @@ phpUpgradeDo() {
 		fi
 	fi
 	if ! timeout 5 bash -c "exec 3<>/dev/tcp/${PRIMARY_SITE}/80" >/dev/null 2>&1; then
-		err "Cannot reach ${PRIMARY_SITE}, where the ionCube loader comes from. Nothing was changed."
+		err "Cannot reach ${PRIMARY_SITE}, the mirror source for installer files. Nothing was changed."
 		exit 5
 	fi
 
@@ -3255,9 +3367,13 @@ phpUpgradeDo() {
 
 	# ---- 2. repositories --------------------------------------------------------
 	out "${Cyan}Enabling the repositories...${Color_Off}"
+	fixEpelRepos
 	if isRHEL; then
 		if ! isFedora; then
-			run "$PKG_MGR" install -y epel-release || out "  ${Yellow}epel-release not installed, continuing${Color_Off}"
+			run "$PKG_MGR" install -y epel-release ||
+				rpmInstallFrom "epel-release-latest-${OS_MAJOR}.noarch.rpm" \
+					"https://dl.fedoraproject.org/pub/epel/epel-release-latest-${OS_MAJOR}.noarch.rpm" "$(mirrorURL "epel-release-latest-${OS_MAJOR}.noarch.rpm")" ||
+				out "  ${Yellow}epel-release not installed, continuing${Color_Off}"
 		fi
 		if [ "$REMI" = "yes" ]; then
 			out "  remi is already configured"
@@ -3266,9 +3382,9 @@ phpUpgradeDo() {
 				run "$PKG_MGR" install -y "$(mirrorURL "remi-release-fedora-${OS_MAJOR}.rpm")" ||
 				fail_out "the remi repository could not be installed. Without it PHP ${TARGET} is not available on ${OS_NAME}."
 		else
-			# the ParsVT mirror first: national-internet servers reach it, rpms.remirepo.net they may not
-			run "$PKG_MGR" install -y "http://${PRIMARY_SITE}/modules/addons/easyservice/Installer/remi-release-${OS_MAJOR}.rpm" ||
-				run "$PKG_MGR" install -y "https://rpms.remirepo.net/enterprise/remi-release-${OS_MAJOR}.rpm" ||
+			# upstream first; our mirror copy is the fallback if upstream is unreachable
+			run "$PKG_MGR" install -y "https://rpms.remirepo.net/enterprise/remi-release-${OS_MAJOR}.rpm" ||
+				run "$PKG_MGR" install -y "$(mirrorURL "remi-release-${OS_MAJOR}.rpm")" ||
 				fail_out "the remi repository could not be installed. Without it PHP ${TARGET} is not available on ${OS_NAME}."
 		fi
 	else
@@ -3318,14 +3434,14 @@ phpUpgradeDo() {
 		fi
 		cd /tmp || fail_out "cannot use /tmp"
 		rm -rf ioncube ioncube_loaders_lin*.tar.gz*
-		fetchFile "$LOADER_TGZ" "$(mirrorURL "$LOADER_TGZ")" "https://downloads.ioncube.com/loader_downloads/$LOADER_TGZ" ||
+		fetchFile "$LOADER_TGZ" "https://downloads.ioncube.com/loader_downloads/$LOADER_TGZ" "$(mirrorURL "$LOADER_TGZ")" ||
 			fail_out "the loader archive could not be downloaded"
 		run tar xfz "$LOADER_TGZ" || fail_out "the loader archive could not be extracted"
 		LOADER_SO="ioncube/ioncube_loader_lin_${TARGET}.so"
 		if [ ! -f "$LOADER_SO" ]; then
 			out ""
 			out "  available loaders in this archive:"
-			ls -1 ioncube/ioncube_loader_lin_*.so 2>/dev/null | sed 's/^/    /' || true
+			find ioncube -maxdepth 1 -name 'ioncube_loader_lin_*.so' 2>/dev/null | sort | sed 's/^/    /' || true
 			fail_out "there is no loader for PHP ${TARGET} in the archive. Get a newer archive from ionCube."
 		fi
 		cp "$LOADER_SO" "$NEW_EXT_DIR/" || fail_out "the loader could not be copied to $NEW_EXT_DIR"
@@ -3353,7 +3469,7 @@ phpUpgradeDo() {
 		if isRHEL; then
 			(
 				cd /tmp && rm -rf timezonedb-2026.6.tgz &&
-					fetchFile timezonedb-2026.6.tgz "$(mirrorURL timezonedb-2026.6.tgz)" "https://pecl.php.net/get/timezonedb-2026.6.tgz" &&
+					fetchFile timezonedb-2026.6.tgz "https://pecl.php.net/get/timezonedb-2026.6.tgz" "$(mirrorURL timezonedb-2026.6.tgz)" &&
 					pear install -f timezonedb-2026.6.tgz
 			) >/dev/null 2>&1 || rc=$?
 			rm -f /tmp/timezonedb-2026.6.tgz
@@ -3475,7 +3591,7 @@ phpUpgradeDo() {
 	exit 0
 }
 
-# Entry point: --php-upgrade or menu option 6. Always exits. Runs without set -e, like the standalone script.
+# Entry point: --php-upgrade or menu option 5. Always exits.
 phpUpgrade() {
 	set +e
 	phpUpgradeParseArgs "$@"
@@ -3500,9 +3616,7 @@ phpUpgrade() {
 	phpUpgradeDo
 }
 
-# #############################################################################
 # Main flow
-# #############################################################################
 for cliarg in "$@"; do
 	case "$cliarg" in
 	--php-upgrade) PHP_UPGRADE_CLI="yes" ;;
@@ -3536,6 +3650,11 @@ echo -e "██      ██   ██ ██   ██ ███████   █
 echo -e "Shell script to install ParsVT CRM on Linux.\n"
 printSupportedOS
 echo -e "\nPlease run as root. if you are not, enter '0' now and enter 'sudo su' before running the script.${Color_Off}"
+if [ "$(id -u)" -ne 0 ]; then
+	echo -e "\n${Red}This script must be run as root!${Color_Off}"
+	echo -e "Please enter 'sudo su' and run the script again."
+	abortOperation
+fi
 printSystemInfo
 if [ "$PANEL" != "none" ]; then
 	output ""
@@ -3551,10 +3670,12 @@ fi
 if isNewerThanTested; then
 	output "\n${Yellow}${UNTESTED_NOTE}${Color_Off}"
 fi
+if [ -e /etc/resolv.conf.parsvt ]; then
+	mv /etc/resolv.conf.parsvt /etc/resolv.conf
+fi
 startInstallation
-restoreDNS
 cd /root
-if [ "$installationType" = "Install" ] || [ "$installationType" = "Install2" ]; then
+if [ "$installationType" = "Install" ]; then
 	if [ -e /var/www/html/config.inc.php ]; then
 		output "\n${Red}VtigerCRM already exists!${Color_Off}"
 		output "Press Ctrl+C within the next 10 seconds to cancel the installation."
@@ -3562,17 +3683,10 @@ if [ "$installationType" = "Install" ] || [ "$installationType" = "Install2" ]; 
 		INSTALLTYPE="Exist"
 		sleep 10
 	fi
-	if [ "$installationType" != "Install2" ]; then
-		checkInternetConnection
-	fi
+	checkInternetConnection
 	prepareOS "You have to install Apache, PHP and MySQL manually."
 	output "Installing: ${Green}Vtiger ${VTIGER_VERSION} / PHP ${PHP_TARGET}${Color_Off}"
 	checkSupportedCombination
-	if [ "$installationType" = "Install2" ] && ! isNationalInternetCapable; then
-		output "\n${Red}Operating system is not supported!${Color_Off}"
-		output "ParsVT (No-Internet) installer only installs on AlmaLinux 9."
-		abortOperation
-	fi
 	read -ra ipsarray <<<"$(getAllIPs)"
 	if [ "${#ipsarray[@]}" -gt 0 ]; then
 		if [ "${#ipsarray[@]}" -gt 1 ]; then
@@ -3599,7 +3713,7 @@ if [ "$installationType" = "Install" ] || [ "$installationType" = "Install2" ]; 
 	output "\nParsVT CRM will be installed on ${Green}${ETH_DEV}${Color_Off}\n"
 	checkLicense
 	ensureBootstrapTools
-	RESPONSE=$(curl -fs --connect-timeout 15 --retry 2 -d "licenseid=$LICENSEKEY&serverip=$ETH_DEV" -H "Content-Type: application/x-www-form-urlencoded" -X POST "http://$primarySite/modules/addons/easyservice/Installer/check.php" || true)
+	RESPONSE=$(curl -fs --connect-timeout 15 --retry 2 -d "licenseid=$LICENSEKEY&serverip=$ETH_DEV" -H "Content-Type: application/x-www-form-urlencoded" -X POST "https://$primarySite/modules/addons/easyservice/Installer/check.php" || true)
 	if [ -z "$RESPONSE" ]; then
 		output "\n${Red}The license server ($primarySite) could not be reached. Check the network and DNS and run the installer again.${Color_Off}"
 		abortOperation
@@ -3613,9 +3727,6 @@ if [ "$installationType" = "Install" ] || [ "$installationType" = "Install2" ]; 
 	fi
 	output "\n${Green}${LICENSEKEY}${Color_Off} will be used as the license key.\n"
 	askBackupKeep
-	if [ "$installationType" != "Install2" ]; then
-		setDNS
-	fi
 	disableSELinux
 	updatePackage
 	installPackage
@@ -3685,7 +3796,6 @@ if [ "$installationType" = "Repair" ]; then
 	output "${Green}Backup and restore scripts installed in /usr/local/bin.${Color_Off}"
 	checkInternetConnection
 	prepareOS "ParsVT repair script only works on the operating systems listed above."
-	setDNS
 	disableSELinux
 	set +e
 	updatePackage
@@ -3735,7 +3845,6 @@ fi
 if [ "$installationType" = "clamAV" ]; then
 	checkInternetConnection
 	prepareOS "You have to install ClamAV manually."
-	setDNS
 	set +e
 	updatePackage
 	installPackage
@@ -3745,8 +3854,8 @@ if [ "$installationType" = "clamAV" ]; then
 	if isDebianFamily; then
 		pkgInstall clamav clamav-freshclam acl
 	else
-		$(rhelPM) install $DNF_SKIP epel-release -y
-		$(rhelPM) install $DNF_SKIP clamav clamav-update -y
+		$(rhelPM) install $DNF_SKIP epel-release -y || true
+		$(rhelPM) install $DNF_SKIP clamav clamav-update -y || true
 	fi
 	if ! command -v clamscan >/dev/null 2>&1; then
 		output "${Red}ClamAV could not be installed.${Color_Off}"
@@ -3770,8 +3879,8 @@ if [ "$installationType" = "clamAV" ]; then
 		output "${Yellow}daily_clamscan.txt could not be downloaded; a minimal scan of /var/www/html was set up instead.${Color_Off}"
 	fi
 	chmod 700 /usr/local/bin/daily_clamscan.sh
-	setfacl -m u:root:rwx /var/log/clamav
-	setfacl -m u:root:rx /usr/local/bin/daily_clamscan.sh
+	setfacl -m u:root:rwx /var/log/clamav || true
+	setfacl -m u:root:rx /usr/local/bin/daily_clamscan.sh || true
 	cronAdd "/usr/local/bin/daily_clamscan.sh" "0 2 * * * /usr/local/bin/daily_clamscan.sh"
 	svcEnableNow crond
 	systemctl daemon-reload
@@ -3784,7 +3893,6 @@ if [ "$installationType" = "SSL" ]; then
 	fi
 	checkInternetConnection
 	prepareOS "You have to install SSL manually."
-	setDNS
 	set +e
 	updatePackage
 	installPackage
@@ -3838,4 +3946,3 @@ fi
 if [ "$installationType" = "Convert" ]; then
 	convertToAlma
 fi
-restoreDNS
