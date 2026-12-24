@@ -684,6 +684,15 @@ fetchFile() {
 		rm -f "$tmp"
 		if command -v curl >/dev/null 2>&1; then
 			curl -fsSL --connect-timeout 15 --max-time 1800 --retry 2 -o "$tmp" "$url" 2>/dev/null || true
+			if [ ! -s "$tmp" ]; then
+				case "$url" in
+				*"://$primarySite/"*|*"://license.$primarySite/"*)
+					# retry with an empty OpenSSL config (system FIPS policy can reject this
+					# retry with an empty OpenSSL config (system FIPS policy can reject this
+					OPENSSL_CONF=/dev/null curl -fsSL --connect-timeout 15 --max-time 1800 --retry 2 -o "$tmp" "$url" 2>/dev/null || true
+					;;
+				esac
+			fi
 		else
 			wget -q --tries=3 --timeout=30 -O "$tmp" "$url" 2>/dev/null || true
 		fi
@@ -1167,6 +1176,18 @@ precheckLicense() {
 		checkLicense
 	fi
 }
+# License POST: plain attempt, then the same with an empty OpenSSL config
+# (system FIPS policy can reject this server chain; see fetchFile).
+licensePost() {
+	local body="" out=""
+	body="licenseid=$(urlEncode "$LICENSEKEY")&serverip=$(urlEncode "$ETH_DEV")"
+	out=$(curl -fs --connect-timeout 15 --retry 2 -d "$body" -H "Content-Type: application/x-www-form-urlencoded" -X POST "https://$primarySite/modules/addons/easyservice/Installer/check.php" 2>/dev/null || true)
+	if [ -z "$out" ]; then
+		out=$(OPENSSL_CONF=/dev/null curl -fs --connect-timeout 15 --retry 2 -d "$body" -H "Content-Type: application/x-www-form-urlencoded" -X POST "https://$primarySite/modules/addons/easyservice/Installer/check.php" 2>/dev/null || true)
+	fi
+	printf '%s' "$out"
+}
+
 checkLicense() {
 	if [[ $counter -gt 3 ]]; then
 		echo -e "\n${Red}The number of incorrect entries exceeded!${Color_Off}"
@@ -1841,6 +1862,9 @@ installPHPRepository() {
 		output "Please check the server's internet connection and DNS settings and run the installer again."
 		abortOperation
 	fi
+	# fix the EPEL metalinks now: the installs below refresh repo metadata and
+	# would fail on a dead mirrors.fedoraproject.org before any later fix runs
+	fixEpelRepos
 	# replaces --enablerepo=powertools/crb, which is fatal on RHEL and Oracle Linux
 	rhelEnableCRB
 	$pm install --enablerepo=remi $DNF_SKIP epel-release perl perl-Net-SSLeay openssl perl-IO-Tty perl-Encode-Detect htop iotop perl-Digest-MD5 perl-Digest-SHA proxychains-ng -y
@@ -1869,6 +1893,7 @@ installApachePHP() {
 		debianSwitchApachePHP "$v" modphp
 		svcEnable httpd
 	else
+		fixEpelRepos
 		pm=$(rhelPM)
 		# python-certbot-apache on EL7, python3-certbot-apache on EL8+; the missing one is skipped
 		pkgs="httpd httpd-devel mod_ssl python-certbot-apache python3-certbot-apache certbot"
@@ -1993,6 +2018,7 @@ installMariaDB() {
 	if isDebianFamily; then
 		pkgInstall mariadb-server mariadb-client mariadb-backup
 	else
+		fixEpelRepos
 		# shellcheck disable=SC2046
 		$(rhelPM) install $(remiOpt) $DNF_SKIP mariadb mariadb-server mariadb-backup mariadb-common mariadb-devel galera php-mysql php-mysqlnd phpMyAdmin -y
 	fi
@@ -3713,7 +3739,7 @@ if [ "$installationType" = "Install" ]; then
 	output "\nParsVT CRM will be installed on ${Green}${ETH_DEV}${Color_Off}\n"
 	checkLicense
 	ensureBootstrapTools
-	RESPONSE=$(curl -fs --connect-timeout 15 --retry 2 -d "licenseid=$LICENSEKEY&serverip=$ETH_DEV" -H "Content-Type: application/x-www-form-urlencoded" -X POST "https://$primarySite/modules/addons/easyservice/Installer/check.php" || true)
+	RESPONSE=$(licensePost)
 	if [ -z "$RESPONSE" ]; then
 		output "\n${Red}The license server ($primarySite) could not be reached. Check the network and DNS and run the installer again.${Color_Off}"
 		abortOperation
