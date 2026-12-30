@@ -3,7 +3,7 @@
 # Program: ParsVT CRM Installation Script
 # Developer: Hamid Rabiei, Mohammad Hadadpour
 # Release: 1397-12-10
-# Update: 1405-09-24
+# Update: 1405-10-09
 # #########################################
 # Unified installer: Vtiger 8 / PHP 8.3, Vtiger 7 / PHP 7.4 (deprecated),
 # repair, ionCube, ClamAV, SSL, the PHP 8.3 upgrader (--php-upgrade)
@@ -45,7 +45,7 @@ app_dir=""
 adminPWD="123456789"
 mysqlPWD="123456789"
 installationType="Install"
-JavaVersion="461"
+JavaVersion="513"
 WEBMIN_VERSION="2.680"
 VTIGER_VERSION="8"
 PHP_TARGET="8.3"
@@ -514,7 +514,7 @@ debianAddPHPRepo() {
 		output "${Green}PHP $ver is provided by $OS_NAME itself, no extra repository needed.${Color_Off}"
 		return 0
 	fi
-	aptGet install ca-certificates curl gnupg lsb-release
+	aptGet install ca-certificates curl gnupg lsb-release >/dev/null 2>&1 || true
 	if isUbuntu; then
 		aptGet install software-properties-common >/dev/null 2>&1 || true
 		if ! LC_ALL=C.UTF-8 add-apt-repository -y ppa:ondrej/php; then
@@ -1531,11 +1531,11 @@ updatePackage() {
 		output "${Yellow}${OS_NAME} is end of life. Consider converting to AlmaLinux 8 first (menu option 8).${Color_Off}"
 	fi
 	output "\n${Cyan}Updating installed packages...${Color_Off}"
-	yum install $DNF_SKIP dnf dnf-plugins-core -y
+	yum install $DNF_SKIP dnf dnf-plugins-core -y || true
 	if grep -rnwq "/etc/redhat-release" -e "CentOS" && [ "$installationType" != "Install" ] && [ "$major" = "8" ]; then
-		dnf update $DNF_SKIP --nobest -y
+		dnf update $DNF_SKIP --nobest -y || true
 	else
-		dnf update $DNF_SKIP -y
+		dnf update $DNF_SKIP -y || true
 	fi
 	output "${Green}Installed packages successfully updated!${Color_Off}"
 }
@@ -1544,10 +1544,10 @@ installPackage() {
 	if isDebianFamily; then
 		pkgInstall wget curl expect psmisc net-tools zip unzip tar cron tzdata chrony dnsutils ca-certificates gnupg lsb-release acl iputils-ping procps
 	else
-		dnf install $DNF_SKIP wget curl expect psmisc net-tools yum-utils zip unzip tar crontabs tzdata chrony bind-utils -y
+		dnf install $DNF_SKIP wget curl expect psmisc net-tools yum-utils zip unzip tar crontabs tzdata chrony bind-utils -y || true
 	fi
 	if isRHEL && { [ "$major" = "9" ] || [ "$major" = "10" ]; }; then
-		dnf install $DNF_SKIP initscripts -y
+		dnf install $DNF_SKIP initscripts -y || true
 	fi
 	output "${Green}Required packages successfully installed!${Color_Off}\n"
 }
@@ -1667,15 +1667,35 @@ setRequirements() {
 	restartApache
 	output "${Green}ParsVT requirements have been set!${Color_Off}\n"
 }
+# Oracle Java 8 on RHEL family (aarch64 RPMs are not hosted: x86-64/i586 hosts
+# only; the mirror copy is the fallback). Debian family: the hosted Oracle JDK
+# 21 .deb first, then the distribution OpenJDK. Vtiger itself does not use Java.
+javaIsOracle8() {
+	java -version 2>&1 >/dev/null | grep -qE 'version "1\.8\.0_[0-9]+"'
+}
+javaIsOracle21() {
+	java -version 2>&1 >/dev/null | grep -qE '^java version "21\.'
+}
 installJava() {
-	local kind jarch="x64"
-	# Vtiger itself does not use Java; Debian has no Oracle JDK 8 package, so OpenJDK, non-fatal
+	local kind jarch="x64" deb="/tmp/jdk-21.0.13.1_linux-x64_bin.deb"
 	if isDebianFamily; then
-		if command -v java >/dev/null 2>&1; then
+		if javaIsOracle21; then
 			output "${Green}Java libraries are already installed!${Color_Off}\n"
 			return 0
 		fi
-		output "${Cyan}Installing Java libraries (OpenJDK from ${OS_NAME})...${Color_Off}"
+		output "${Cyan}Installing Java libraries...${Color_Off}"
+		if fetchFile "$deb" "https://files.aweb.asia/JAVA/jdk-21.0.13.1_linux-x64_bin.deb" \
+			"http://files.aweb.asia/JAVA/jdk-21.0.13.1_linux-x64_bin.deb" \
+			"$(mirrorURL jdk-21.0.13.1_linux-x64_bin.deb)"; then
+			if pkgInstall "$deb"; then
+				rm -f "$deb"
+				output "${Green}Java libraries successfully installed!${Color_Off}\n"
+				return 0
+			fi
+			rm -f "$deb"
+		fi
+		# fall back to the distribution OpenJDK
+		output "Installing Java libraries (OpenJDK from ${OS_NAME})..."
 		pkgInstall default-jre-headless || true
 		if command -v java >/dev/null 2>&1; then
 			output "${Green}Java libraries successfully installed!${Color_Off} ${Yellow}(ParsVT is tested with Oracle JDK 8u${JavaVersion})${Color_Off}\n"
@@ -1689,7 +1709,7 @@ installJava() {
 	aarch64 | arm64) jarch="aarch64" ;;
 	*) jarch="i586" ;;
 	esac
-	if java -version 2>&1 >/dev/null | grep -q "java version \"1.8.0_$JavaVersion\""; then
+	if javaIsOracle8; then
 		output "${Green}Java libraries are already installed!${Color_Off}\n"
 		return 0
 	fi
@@ -1700,7 +1720,7 @@ installJava() {
 			"http://files.aweb.asia/JAVA/$kind-8u$JavaVersion-linux-$jarch.rpm" \
 			"$(mirrorURL "$kind-8u$JavaVersion-linux-$jarch.rpm")" || true
 	done
-	if java -version 2>&1 >/dev/null | grep -q "java version \"1.8.0_$JavaVersion\""; then
+	if javaIsOracle8; then
 		output "${Green}Java libraries successfully installed!${Color_Off}\n"
 	else
 		# the CRM is already installed at this point: a missing JRE must not hide the login details
@@ -1867,7 +1887,7 @@ installPHPRepository() {
 	fixEpelRepos
 	# replaces --enablerepo=powertools/crb, which is fatal on RHEL and Oracle Linux
 	rhelEnableCRB
-	$pm install --enablerepo=remi $DNF_SKIP epel-release perl perl-Net-SSLeay openssl perl-IO-Tty perl-Encode-Detect htop iotop perl-Digest-MD5 perl-Digest-SHA proxychains-ng -y
+	$pm install --enablerepo=remi $DNF_SKIP epel-release perl perl-Net-SSLeay openssl perl-IO-Tty perl-Encode-Detect htop iotop perl-Digest-MD5 perl-Digest-SHA proxychains-ng -y || true
 	if [ "$major" = "9" ]; then
 		dnf install --enablerepo=remi $DNF_SKIP epel-next-release -y || true
 	fi
@@ -1891,7 +1911,7 @@ installApachePHP() {
 			pkgInstall apache2 $(getPHPPackages "$v" modphp) certbot python3-certbot-apache unixodbc-dev make build-essential autoconf
 		fi
 		debianSwitchApachePHP "$v" modphp
-		svcEnable httpd
+		svcEnable httpd || true
 	else
 		fixEpelRepos
 		pm=$(rhelPM)
@@ -1900,19 +1920,19 @@ installApachePHP() {
 		if [ "$what" != "apache-only" ]; then
 			pkgs="$pkgs php php-common php-zip php-gd php-mbstring php-mcrypt php-devel php-bcmath php-xml php-odbc php-pear php-imap php-curl php-ldap php-openssl php-intl php-xmlrpc php-soap php-mysql php-mysqlnd php-sqlsrv php-xz php-fpm php-pdo curl-devel unixODBC-devel make gcc"
 			if [ "$major" = "7" ]; then
-				$pm install --enablerepo=remi,remi-php${v//./} $DNF_SKIP $pkgs -y
+				$pm install --enablerepo=remi,remi-php${v//./} $DNF_SKIP $pkgs -y || true
 			else
 				if ! pkgModule reset php || ! pkgModule install "php:remi-${v}"; then
 					output "${Red}The remi PHP ${v} module stream could not be enabled on ${fullname}.${Color_Off}"
 					abortOperation
 				fi
-				dnf install --enablerepo=remi $DNF_SKIP $pkgs -y
+				dnf install --enablerepo=remi $DNF_SKIP $pkgs -y || true
 			fi
 		else
 			# shellcheck disable=SC2046
-			$pm install $(remiOpt) $DNF_SKIP $pkgs -y
+			$pm install $(remiOpt) $DNF_SKIP $pkgs -y || true
 		fi
-		svcEnable httpd
+		svcEnable httpd || true
 	fi
 	if [ "$what" = "apache-only" ]; then
 		output "${Green}Apache successfully installed!${Color_Off}\n"
@@ -2020,7 +2040,7 @@ installMariaDB() {
 	else
 		fixEpelRepos
 		# shellcheck disable=SC2046
-		$(rhelPM) install $(remiOpt) $DNF_SKIP mariadb mariadb-server mariadb-backup mariadb-common mariadb-devel galera php-mysql php-mysqlnd phpMyAdmin -y
+		$(rhelPM) install $(remiOpt) $DNF_SKIP mariadb mariadb-server mariadb-backup mariadb-common mariadb-devel galera php-mysql php-mysqlnd phpMyAdmin -y || true
 	fi
 	if ! command -v mysql >/dev/null 2>&1; then
 		output "${Red}MariaDB could not be installed.${Color_Off}"
@@ -2681,9 +2701,13 @@ installWebmin() {
 			fi
 		fi
 		rm -f /tmp/webmin-key.asc
-		if ! dpkg -s webmin >/dev/null 2>&1 &&
-			fetchFile "$deb" "https://webmin.com/download/deb/webmin-current.deb" "$(mirrorURL "webmin_${WEBMIN_VERSION}_all.deb")"; then
-			aptGet install "$deb" || true
+		if ! dpkg -s webmin >/dev/null 2>&1; then
+			# webmin-current.deb tracks upstream (newer than our pin today); the
+			# pinned copy on our mirror is the fallback. Result version is whatever
+			# was downloaded - both paths then verify with dpkg -s below.
+			if fetchFile "$deb" "https://webmin.com/download/deb/webmin-current.deb" "$(mirrorURL "webmin_${WEBMIN_VERSION}_all.deb")"; then
+				aptGet install "$deb" || true
+			fi
 			rm -f "$deb"
 		fi
 		if ! dpkg -s webmin >/dev/null 2>&1; then
@@ -3929,7 +3953,7 @@ if [ "$installationType" = "SSL" ]; then
 		pkgInstall certbot python3-certbot-apache
 	else
 		# 1. certbot from snap (current releases), 2. the EPEL package when the snap store is unreachable
-		$(rhelPM) install $DNF_SKIP epel-release -y
+		$(rhelPM) install $DNF_SKIP epel-release -y || true
 		$(rhelPM) install $DNF_SKIP snapd mod_ssl -y || true
 		if command -v snap >/dev/null 2>&1 && systemctl enable --now snapd.socket >/dev/null 2>&1; then
 			if [ ! -L "/snap" ]; then
@@ -3942,7 +3966,7 @@ if [ "$installationType" = "SSL" ]; then
 		fi
 		if ! command -v certbot >/dev/null 2>&1; then
 			output "${Yellow}certbot from snap is not available; installing the EPEL package.${Color_Off}"
-			$(rhelPM) install $DNF_SKIP certbot python3-certbot-apache python-certbot-apache -y
+			$(rhelPM) install $DNF_SKIP certbot python3-certbot-apache python-certbot-apache -y || true
 		fi
 	fi
 	if ! command -v certbot >/dev/null 2>&1; then
